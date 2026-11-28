@@ -2,7 +2,7 @@
 # Static checks of compose.yml: the README's "Differences from upstream" that
 # porting an upstream change could undo (a published port, a ${VAR}, the
 # Docker socket, an unpinned image...). Takes seconds and starts nothing.
-# Env files are not read, so it needs no secrets file and prints no secret.
+# It drops the env files, so it needs no secrets file and prints no secret.
 # ci/smoke-test.sh checks the same properties on running containers.
 # The filters below are jq programs: their $names are jq variables.
 # shellcheck disable=SC2016
@@ -22,9 +22,25 @@ check() { # <what must hold> <jq filter printing each offender>
   fi
 }
 
-docker compose config --quiet --no-env-resolution
+# Compose versions differ on whether --no-env-resolution still requires the
+# env files to exist (CI's does), so an override drops env_file from every
+# service: no Compose version looks for the secrets file, none can read it.
+override=$(mktemp)
+trap 'rm -f "$override"' EXIT
+services=$(awk '/^services:/ { inside = 1; next }
+  /^[^[:space:]#]/ { inside = 0 }
+  inside && /^  [A-Za-z0-9_.-]+:/ { sub(/:.*/, ""); sub(/^ +/, ""); print }' compose.yml)
+{
+  echo "services:"
+  for svc in $services; do printf '  %s:\n    env_file: !reset []\n' "$svc"; done
+} > "$override"
+compose() { docker compose -f compose.yml -f "$override" "$@"; }
+
+compose config --quiet
 echo "ok:   compose.yml is valid"
-config=$(docker compose config --no-env-resolution --no-interpolate --format json)
+[ "$(compose config --services | sort)" = "$(sort <<<"$services")" ] \
+  || { echo "FAIL: the services found in compose.yml are not the services Compose sees"; exit 1; }
+config=$(compose config --no-interpolate --format json)
 
 check "every image pinned by tag and digest" \
   '.services | to_entries[] | select(.value.image | test("^[^@$]+:[^@$]+@sha256:[0-9a-f]{64}$") | not) | "\(.key): \(.value.image)"'
