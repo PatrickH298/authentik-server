@@ -44,7 +44,8 @@ differences on every upgrade.
 | authentik trusts `X-Forwarded-For` from every private range | Only from Traefik's fixed addresses on `edge` (`172.30.255.2`, `fd27:5cba:a08c:1::2`) | Any other container on `edge` could claim any client address |
 | Worker with the Docker socket, `./certs` and `user: root` | None of them; a one-shot `init` service gives `/srv/authentik/data` to uid 1000 instead | The socket is root on the host. The embedded outpost needs neither, and certificates are managed in the UI. |
 | Default container privileges | Read-only root filesystems, every capability dropped (Postgres keeps the five its entrypoint needs to drop to its own user), `no-new-privileges`, memory and process limits, rotated logs | Least privilege, as in the ingress stack |
-| One default network | `backend` (internal) for all three, `egress` for the worker only; the server's way out is `edge` | Postgres has no route out and nothing outside the project reaches it |
+| One default network | `backend` (internal) for all three, `egress` for the worker only; the server's way out is `edge` | Postgres has no route out and nothing outside the project reaches it over the network |
+| Postgres's socket inside the container | Its directory bind-mounted from `/srv/authentik/postgres-socket` | borgmatic dumps the database through it, with no password and no network ([State and backups](#state-and-backups)) |
 | Startup analytics on | `AUTHENTIK_DISABLE_STARTUP_ANALYTICS=true` | No telemetry, as in the ingress stack |
 
 authentik already sends `X-Frame-Options: DENY` and `Referrer-Policy:
@@ -335,34 +336,28 @@ docker exec authentik-postgresql-1 dropdb --username authentik authentik && dock
 | --- | --- | --- |
 | `/srv/secrets/authentik.env` | Secrets | Password manager (above) |
 | `/srv/authentik/postgres` | Raw Postgres data | Excluded: the database is backed up with `pg_dump` instead |
+| `/srv/authentik/postgres-socket` | Postgres's Unix socket, for borgmatic | Excluded |
 | `/srv/authentik/data` | Uploaded media (icons, backgrounds), owned by uid 1000 | Files |
 | `/srv/authentik/custom-templates` | Custom email and page templates (read-only in the containers) | Files |
 
-For borgmatic on the host (in cloud-infra's configuration):
+Backups are [borgmatic-compose](https://github.com/PatrickH298/borgmatic-compose)'s
+job, deployed beside this stack: every night it dumps the database through
+Postgres's socket in `/srv/authentik/postgres-socket` and backs up
+`/srv/authentik` without the two excluded directories, read-only. Local
+connections over the socket need no password, so the database password is
+stored nowhere but here, and Postgres joins no network but `backend`. The
+smoke test runs `pg_dump` through the socket from another container, as
+borgmatic does.
 
-```yaml
-source_directories:
-  - /srv/authentik
-exclude_patterns:
-  - /srv/authentik/postgres
-postgresql_databases:
-  - name: authentik
-    username: authentik
-    pg_dump_command: docker exec authentik-postgresql-1 pg_dump
-    pg_restore_command: docker exec -i authentik-postgresql-1 pg_restore
-    psql_command: docker exec -i authentik-postgresql-1 psql
-```
-
-The dump runs over Postgres's local socket inside the container, so it needs
-no password and no published port. The smoke test runs the same `pg_dump`.
+Keep that contract when changing this file: state under `/srv/authentik`,
+the raw data in `postgres`, the socket in `postgres-socket`.
 
 **Restoring onto an empty data disk** works like an
 [import](#importing-an-existing-authentik), with Borg in place of the old
 server, and for the same reason never lets authentik start on an empty
 database: stop doco-cd, put the secrets file back from your password manager,
-start Postgres alone (import steps 3 and 4), restore the database with
-`borgmatic restore --archive latest` and `/srv/authentik/data` and
-`custom-templates` with `borgmatic extract` (ownership is kept), then start
+start Postgres alone (import steps 3 and 4), then restore the database and
+the files as borgmatic-compose's README describes ("Restoring"), and start
 the rest and doco-cd (import steps 8 and 9).
 
 ## Upgrading authentik
@@ -489,7 +484,8 @@ upstream workflow pushes:
   read-only root filesystems, no capabilities, no Docker socket, no published
   ports; authentik as uid 1000; only the server on `edge`; Postgres without a
   route out; `X-Forwarded-For` believed from Traefik's addresses only, over IPv4 and IPv6; initial
-  setup closed; `pg_dump` working; and a second start (as doco-cd does on every
+  setup closed; `pg_dump` working through the socket on the host, from another
+  container, as borgmatic runs it; and a second start (as doco-cd does on every
   deploy) succeeding.
 
 Actions are pinned by commit SHA and the lint tools by hash; Renovate keeps

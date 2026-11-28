@@ -3,7 +3,8 @@
 # no root, no capabilities, read-only filesystems, no published ports, only
 # the server on "edge", X-Forwarded-For trusted from Traefik alone, Postgres
 # without a route out, initial setup closed, idempotent re-deploys, and
-# pg_dump working for backups.
+# pg_dump working for backups through the socket on the host, as borgmatic
+# (borgmatic-compose) runs it.
 #
 # CI only. It creates /srv/secrets/authentik.env and /srv/authentik with
 # throwaway values, and removes the stack and those directories at the end:
@@ -176,9 +177,16 @@ case $root in
 esac
 
 # --- backups ---------------------------------------------------------------------
-dump_bytes=$(docker exec authentik-postgresql-1 pg_dump --username authentik --format custom authentik | wc -c)
+# As borgmatic does it: from another container, with no network, no
+# capabilities and the socket directory mounted read-only, no password.
+[ -S /srv/authentik/postgres-socket/.s.PGSQL.5432 ] || sudo test -S /srv/authentik/postgres-socket/.s.PGSQL.5432 \
+  || fail "no Postgres socket in /srv/authentik/postgres-socket"
+postgres_image=$(grep -m1 'library/postgres' <<<"$images")
+dump_bytes=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  -v /srv/authentik/postgres-socket:/sockets:ro "$postgres_image" \
+  pg_dump --host /sockets --username authentik --no-password --format custom authentik | wc -c)
 [ "$dump_bytes" -gt 100000 ] || fail "pg_dump produced only $dump_bytes bytes"
-pass "pg_dump through docker exec: $dump_bytes bytes"
+pass "pg_dump through the socket on the host, from another container: $dump_bytes bytes"
 
 # --- re-deploy, as doco-cd does on every change ----------------------------------
 docker compose up -d --wait --wait-timeout 300

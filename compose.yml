@@ -107,13 +107,21 @@ services:
     networks:
       backend: {}
     tmpfs:
-      - /var/run/postgresql:size=1m,uid=70,gid=70,mode=3775,noexec,nosuid,nodev
       - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
     volumes:
       # The raw data directory. Backups use pg_dump instead (README.md).
       - type: bind
         source: /srv/authentik/postgres
         target: /var/lib/postgresql/data
+        bind:
+          create_host_path: true
+      # The socket directory, on the host so that borgmatic
+      # (PatrickH298/borgmatic-compose) can run pg_dump through it: local
+      # connections need no password, and Postgres joins no other network.
+      # The entrypoint gives it to the postgres user (uid 70), mode 3775.
+      - type: bind
+        source: /srv/authentik/postgres-socket
+        target: /var/run/postgresql
         bind:
           create_host_path: true
 
@@ -212,7 +220,8 @@ networks:
   edge:
     external: true
   # Postgres, server and worker. No route out: Postgres cannot reach the
-  # internet, and nothing outside this project can reach Postgres.
+  # internet, and nothing outside this project can reach Postgres over the
+  # network (borgmatic uses its socket, /srv/authentik/postgres-socket).
   backend:
     internal: true
   # The worker's way out.
