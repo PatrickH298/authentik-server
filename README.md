@@ -479,7 +479,7 @@ docker stats --no-stream $(docker ps -q --filter label=com.docker.compose.projec
   ingress's, and checks every service healthy and the reported version;
   read-only root filesystems, no capabilities, no Docker socket, no published
   ports; authentik as uid 1000; only the server on `edge`; Postgres without a
-  route out; `X-Forwarded-For` believed from Traefik's address only; initial
+  route out; `X-Forwarded-For` believed from Traefik's addresses only, over IPv4 and IPv6; initial
   setup closed; `pg_dump` working; and a second start (as doco-cd does on every
   deploy) succeeding.
 

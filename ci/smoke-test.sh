@@ -12,10 +12,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 SECRETS=/srv/secrets/authentik.env
-# The ingress stack's edge network and Traefik's address on it
-# (traefik-crowdsec compose.yaml).
+# The ingress stack's edge network and Traefik's addresses on it
+# (traefik-crowdsec compose.yaml), and an untrusted client's. All outside the
+# ranges Docker assigns from, so nothing else can hold them.
 TRAEFIK_IPV4=172.30.255.2
-OTHER_IPV4=172.30.255.200
+TRAEFIK_IPV6=fd27:5cba:a08c:1::2
+OTHER_IPV4=172.30.255.100
+OTHER_IPV6=fd27:5cba:a08c:1::100
 # Set to false where the kernel has no IPv6 (some sandboxes); CI has it.
 SMOKE_IPV6=${SMOKE_IPV6:-true}
 
@@ -113,35 +116,59 @@ has_default_route authentik-worker-1 || fail "worker has no route out"
 pass "postgresql has no route out; the worker has one"
 
 # A client on edge, using the authentik image's Python (no other image).
-probe() { # <source address> <path> [header: value]...
-  local ip=$1 path=$2
+# Source addresses come from $from (docker run options); the client connects
+# to <target>, a name or an address.
+probe() { # <target> <path> [header: value]...
+  local target=$1 path=$2
   shift 2
-  docker run --rm --network edge --ip "$ip" --entrypoint python "$image" -c '
+  docker run --rm --network edge "${from[@]}" --entrypoint python "$image" -c '
 import http.client, sys
 headers = {"Host": "auth.holderhub.net", "X-Forwarded-Proto": "https"}
-headers.update(h.split(": ", 1) for h in sys.argv[2:])
-c = http.client.HTTPConnection("authentik", 9000, timeout=10)
-c.request("GET", sys.argv[1], headers=headers)
+headers.update(h.split(": ", 1) for h in sys.argv[3:])
+c = http.client.HTTPConnection(sys.argv[1], 9000, timeout=10)
+c.request("GET", sys.argv[2], headers=headers)
 r = c.getresponse()
 print(r.status, r.getheader("Location") or "")
-' "$path" "$@"
+' "$target" "$path" "$@"
 }
+# Traefik's addresses, in every family edge has.
+traefik_from=(--ip "$TRAEFIK_IPV4")
+[ "$SMOKE_IPV6" != "true" ] || traefik_from+=(--ip6 "$TRAEFIK_IPV6")
 
-[ "$(probe "$TRAEFIK_IPV4" /-/health/ready/)" = "200 " ] || fail "server not ready at http://authentik:9000 over edge"
+from=("${traefik_from[@]}")
+[ "$(probe authentik /-/health/ready/)" = "200 " ] || fail "server not ready at http://authentik:9000 over edge"
 pass "server answers over edge as 'authentik'"
 
-run=$RANDOM$RANDOM
-probe "$TRAEFIK_IPV4" /-/health/live/ "X-Forwarded-For: 203.0.113.9" "User-Agent: smoke-trusted-$run" >/dev/null
-probe "$OTHER_IPV4" /-/health/live/ "X-Forwarded-For: 198.51.100.7" "User-Agent: smoke-untrusted-$run" >/dev/null
-sleep 2
-logs=$(logs_server)
-trusted=$(grep "smoke-trusted-$run" <<<"$logs") || fail "no log line for the trusted probe"
-untrusted=$(grep "smoke-untrusted-$run" <<<"$logs") || fail "no log line for the untrusted probe"
-grep -q '"remote":"203.0.113.9"' <<<"$trusted" || fail "X-Forwarded-For from Traefik's address was not used"
-grep -q "\"remote\":\"$OTHER_IPV4\"" <<<"$untrusted" || fail "X-Forwarded-For from another container on edge was believed"
-pass "X-Forwarded-For believed from $TRAEFIK_IPV4 only"
+# Traefik may reach the server over either family: check the trust boundary
+# in each, aimed at the server's own address so the family is certain.
+edge_ip() { docker inspect -f "{{with index .NetworkSettings.Networks \"edge\"}}{{.$1}}{{end}}" authentik-server-1; }
+check_trust() { # <family> <server address> <trusted source> <untrusted source>
+  local family=$1 server=$2 trusted_ip=$3 other_ip=$4 run=$RANDOM$RANDOM flag
+  [ "$family" = v4 ] && flag=--ip || flag=--ip6
+  from=("$flag" "$trusted_ip")
+  probe "$server" /-/health/live/ "X-Forwarded-For: 203.0.113.9" "User-Agent: smoke-trusted-$family-$run" >/dev/null
+  from=("$flag" "$other_ip")
+  probe "$server" /-/health/live/ "X-Forwarded-For: 198.51.100.7" "User-Agent: smoke-untrusted-$family-$run" >/dev/null
+  sleep 2
+  logs=$(logs_server)
+  trusted=$(grep "smoke-trusted-$family-$run" <<<"$logs") || fail "$family: no log line for the trusted probe"
+  untrusted=$(grep "smoke-untrusted-$family-$run" <<<"$logs") || fail "$family: no log line for the untrusted probe"
+  grep -q '"remote":"203.0.113.9"' <<<"$trusted" \
+    || fail "$family: X-Forwarded-For from Traefik's address $trusted_ip was not used"
+  # A dual-stack listener may see an IPv4 client as ::ffff:<address>.
+  grep -qE "\"remote\":\"(::ffff:)?$other_ip\"" <<<"$untrusted" \
+    || fail "$family: X-Forwarded-For from another container on edge ($other_ip) was believed"
+  pass "$family: X-Forwarded-For believed from $trusted_ip only"
+}
+check_trust v4 "$(edge_ip IPAddress)" "$TRAEFIK_IPV4" "$OTHER_IPV4"
+if [ "$SMOKE_IPV6" = "true" ]; then
+  server_v6=$(edge_ip GlobalIPv6Address)
+  [ -n "$server_v6" ] || fail "the server has no IPv6 address on edge"
+  check_trust v6 "$server_v6" "$TRAEFIK_IPV6" "$OTHER_IPV6"
+fi
 
-root=$(probe "$TRAEFIK_IPV4" /)
+from=("${traefik_from[@]}")
+root=$(probe authentik /)
 case $root in
   "302 /setup"*) fail "initial setup is open despite AUTHENTIK_BOOTSTRAP_PASSWORD" ;;
   "302 "*) pass "initial setup closed: / redirects to ${root#302 }" ;;
