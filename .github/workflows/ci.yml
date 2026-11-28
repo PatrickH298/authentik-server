@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Nothing by default; each job asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Not required status checks: commits the upstream-compose workflow pushes to
+# Renovate branches start no workflows, so a required check would never
+# report on them. Look at these before merging.
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install lint tools (versions and hashes pinned in ci/requirements.txt)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install --quiet --require-hashes -r ci/requirements.txt
+          echo "$RUNNER_TEMP/lint/bin" >> "$GITHUB_PATH"
+
+      - name: yamllint
+        run: yamllint --strict .
+
+      - name: shellcheck
+        run: shellcheck ci/*.sh
+
+      - name: actionlint
+        run: actionlint
+
+      - name: zizmor (GitHub Actions security)
+        run: zizmor --persona regular .github/workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: upstream/compose.yml is authentik's file, unmodified
+        # The workflow can only show upstream changes if this copy is exact.
+        run: |
+          version=$(grep -m1 -oE 'AUTHENTIK_TAG:-[^}]+' upstream/compose.yml)
+          version=${version#AUTHENTIK_TAG:-}
+          curl --fail --silent --show-error --proto '=https' --retry 3 --max-time 60 \
+            "https://raw.githubusercontent.com/goauthentik/authentik/version/$version/lifecycle/container/compose.yml" \
+            | cmp - upstream/compose.yml
+
+  smoke:
+    name: Smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Docker versions
+        run: docker version && docker compose version
+
+      - name: Run ci/smoke-test.sh
+        run: ci/smoke-test.sh

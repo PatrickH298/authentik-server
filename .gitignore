@@ -1,0 +1,12 @@
+# This repository is public. Secrets live on the host only, in
+# /srv/secrets/authentik.env (README.md); nothing like them belongs here.
+.env
+*.env
+secrets/
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

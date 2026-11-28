@@ -1,0 +1,3 @@
+# LF everywhere: these files run on Linux hosts, and a CRLF in a shell script
+# or a YAML value breaks it.
+* text=auto eol=lf

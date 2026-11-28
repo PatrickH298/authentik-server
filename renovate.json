@@ -1,0 +1,35 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Images are pinned by tag and digest; Renovate keeps both current. Nothing merges itself: merging to main deploys (doco-cd), so every update waits for your review. README.md, 'Upgrading authentik'.",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "labels": ["dependencies"],
+  "gitIgnoredAuthors": ["41898282+github-actions[bot]@users.noreply.github.com"],
+  "ignorePaths": ["upstream/**"],
+  "pip_requirements": {
+    "enabled": false
+  },
+  "pip-compile": {
+    "managerFilePatterns": ["/^ci/requirements\\.txt$/"]
+  },
+  "packageRules": [
+    {
+      "description": "A Postgres major upgrade needs a dump and restore; it can never be a plain image bump",
+      "matchPackageNames": ["postgres", "docker.io/library/postgres"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "description": "Patches for the running authentik release line get their own pull request, apart from the next line",
+      "matchPackageNames": ["ghcr.io/goauthentik/server"],
+      "separateMinorPatch": true
+    },
+    {
+      "description": "CI-only tooling cannot affect the deployed stack: one grouped pull request",
+      "matchManagers": ["github-actions", "pip-compile"],
+      "groupName": "CI tooling"
+    }
+  ]
+}
