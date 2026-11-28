@@ -6,7 +6,8 @@ name: Upstream compose file
 #
 # Only git, curl and grep, and no actions at all: nothing to pin or trust
 # beyond the runner. Commits pushed with the workflow token start no other
-# workflows, so no status check can be required in this repository.
+# workflows, except through workflow_dispatch: after its commit the job starts
+# CI that way, so the pull request's required checks report on the new head.
 
 on:
   pull_request:
@@ -32,6 +33,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write # push the upstream file to the Renovate branch
+      actions: write # start CI on the commit it pushed (workflow_dispatch)
     env:
       HEAD_REF: ${{ github.event.pull_request.head.ref }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -135,8 +137,21 @@ jobs:
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           echo "::add-mask::$auth"
           git -c http.extraheader="AUTHORIZATION: basic $auth" push -q origin "HEAD:refs/heads/$HEAD_REF"
+          # A commit pushed with the workflow token starts no workflow, but a
+          # workflow_dispatch does: run CI on the new head, so the required
+          # checks report on it. The ref goes into JSON, so check it first;
+          # the header comes from a file descriptor, off the command line.
+          if [[ ! $HEAD_REF =~ ^renovate/[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error title=Unexpected branch name::Not starting CI for '$HEAD_REF'"
+            exit 1
+          fi
+          curl --fail --silent --show-error --proto '=https' --retry 3 --max-time 30 \
+            -X POST -H @<(printf 'Authorization: Bearer %s\n' "$GH_TOKEN") \
+            -H 'Accept: application/vnd.github+json' \
+            --data "{\"ref\": \"$HEAD_REF\"}" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches"
           {
-            echo "Upstream compose.yml changed from $OLD to $NEW: committed to this pull request. Port what applies to compose.yml."
+            echo "Upstream compose.yml changed from $OLD to $NEW: committed to this pull request, and CI started on it. Port what applies to compose.yml."
             echo
             echo '````diff'
             git diff "origin/$BASE_REF" HEAD -- upstream/compose.yml

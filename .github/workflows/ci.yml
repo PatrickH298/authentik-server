@@ -13,9 +13,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Not required status checks: commits the upstream-compose workflow pushes to
-# Renovate branches start no workflows, so a required check would never
-# report on them. Look at these before merging.
+# The job names are the required status checks in this repository's ruleset;
+# rename them there too. Commits the upstream-compose workflow pushes to
+# Renovate branches start this workflow through workflow_dispatch, so these
+# checks report on them as well.
 jobs:
   lint:
     name: Lint
@@ -56,6 +57,20 @@ jobs:
           curl --fail --silent --show-error --proto '=https' --retry 3 --max-time 60 \
             "https://raw.githubusercontent.com/goauthentik/authentik/version/$version/lifecycle/container/compose.yml" \
             | cmp - upstream/compose.yml
+
+  compose:
+    name: Compose config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run ci/check-compose.sh
+        run: ci/check-compose.sh
 
   smoke:
     name: Smoke test

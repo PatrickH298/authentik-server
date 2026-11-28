@@ -26,8 +26,8 @@ must never hold one.
 | `upstream/compose.yml` | authentik's published compose file for the version in `compose.yml`, unmodified | The upstream workflow, on version-bump pull requests |
 | `.doco-cd.yml` | doco-cd deployment settings: project name, compose file, timeout | You |
 | `.github/workflows/upstream-compose-on-renovate.yml` | Puts upstream's file for the new version into Renovate pull requests | You |
-| `.github/workflows/ci.yml` | Lint, and a smoke test that starts the stack and checks its security properties | You |
-| `ci/` | The smoke test and the lint tools' pinned versions and hashes | You, Renovate |
+| `.github/workflows/ci.yml` | Lint, static checks of `compose.yml`, and a smoke test that starts the stack and checks its security properties | You |
+| `ci/` | The compose checks, the smoke test, and the lint tools' pinned versions and hashes | You, Renovate |
 | `renovate.json` | Renovate settings | You |
 
 ## Differences from upstream
@@ -399,14 +399,15 @@ Before merging:
   - Postgres's default image: never copy a major version change ([below](#postgres-major-upgrades));
   - published ports, the Docker socket, `/certs`, `user: root`, `.env` and `${VAR}`: leave them out, this setup replaces them on purpose.
 - [ ] Commit your changes to `compose.yml` on the Renovate branch. Renovate keeps managing the branch after the workflow's commit (`gitIgnoredAuthors`), and if it rebases, the workflow commits again.
-- [ ] Check the CI run for the latest commit you or Renovate pushed: the smoke test boots the new version with this repository's hardening.
+- [ ] Check CI on the pull request's latest commit: `Compose config` catches a port, placeholder or socket copied from upstream, and the smoke test boots the new version with this repository's hardening.
 - [ ] For a new release line, confirm last night's borgmatic backup succeeded.
 - [ ] Merge. doco-cd deploys within its polling interval.
 - [ ] Sign in, check the version in the admin interface, and check whatever relies on authentik.
 
-No status check can be required in this repository: commits pushed with the
-workflow's token start no other workflows, so a required check would never
-report on them.
+`Lint`, `Compose config` and `Smoke test` work as required status checks.
+A commit pushed with the workflow's token starts no workflow by itself, so the
+upstream workflow starts CI on its own commit through `workflow_dispatch`, and
+the checks report on every head of the pull request.
 
 ### Postgres major upgrades
 
@@ -470,10 +471,18 @@ docker stats --no-stream $(docker ps -q --filter label=com.docker.compose.projec
 
 ## CI
 
-`ci.yml` runs on every pull request and on `main`:
+`ci.yml` runs on every pull request, on `main`, and on every commit the
+upstream workflow pushes:
 
 - **Lint**: yamllint, shellcheck, actionlint, zizmor, and a check that
   `upstream/compose.yml` is byte for byte authentik's file for its version.
+- **Compose config** (`ci/check-compose.sh`): static checks of `compose.yml`
+  against [Differences from upstream](#differences-from-upstream), in seconds
+  and without starting anything or reading secrets: valid; images pinned by
+  digest; no interpolation; no published ports; state only under
+  `/srv/authentik`; no Docker socket; read-only, no capabilities and
+  `no-new-privileges` on every service; nothing privileged; server and worker
+  not root; only the server on `edge`. It names the exact key that breaks a rule.
 - **Smoke test** (`ci/smoke-test.sh`): starts `compose.yml` as deployed, on a
   runner with throwaway secrets and an `edge` network addressed like the
   ingress's, and checks every service healthy and the reported version;
