@@ -1,0 +1,219 @@
+# authentik on the authentik VM, behind the Traefik + CrowdSec ingress stack
+# (PatrickH298/traefik-crowdsec). doco-cd deploys this file from main.
+#
+# Adapted from authentik's published compose file, kept unmodified beside it
+# in upstream/compose.yml. The differences are deliberate and survive every
+# upgrade (README.md, "Differences from upstream"):
+#   - images pinned as tag@digest, updated by Renovate;
+#   - state bind-mounted under /srv (the data disk), Postgres included;
+#   - secrets only in /srv/secrets/authentik.env: no ${VAR} placeholders here
+#     and no .env file in the repository, which is public;
+#   - no published ports: Traefik reaches the server over the "edge" network;
+#   - no Docker socket, no /certs and no root: every long-running container
+#     has a read-only root filesystem and drops its capabilities.
+#
+# The public host name and Traefik's addresses are the only host-specific
+# values, and neither is secret.
+
+name: authentik
+
+x-logging: &logging
+  # Docker's "local" driver rotates and compresses, as in the ingress stack.
+  # CrowdSec can still read these logs through the Docker API.
+  driver: local
+  options:
+    max-size: 10m
+    max-file: "5"
+
+x-secrets: &secrets
+  # Read by Compose when it creates the containers: on the host, by doco-cd,
+  # which must have this file mounted at the same path. It lives on the data
+  # disk, so if /srv is not mounted, nothing starts (and Postgres cannot
+  # initialise an empty database on the system disk). Contents: README.md.
+  env_file:
+    - path: /srv/secrets/authentik.env
+      required: true
+
+x-authentik-environment: &authentik-environment
+  AUTHENTIK_POSTGRESQL__HOST: postgresql
+  AUTHENTIK_POSTGRESQL__NAME: authentik
+  AUTHENTIK_POSTGRESQL__USER: authentik
+  # Read from POSTGRES_PASSWORD in the secrets file, the same variable the
+  # postgresql service uses, so the password is stored once.
+  AUTHENTIK_POSTGRESQL__PASSWORD: env://POSTGRES_PASSWORD
+  # Believe X-Forwarded-For only from Traefik's fixed addresses on "edge"
+  # (traefik-crowdsec compose.yaml). authentik's default trusts every
+  # private range, which would include any other container on "edge".
+  AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS: 172.30.255.2/32,fd27:5cba:a08c:1::2/128
+  AUTHENTIK_DISABLE_STARTUP_ANALYTICS: "true"
+  AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  logging: *logging
+
+services:
+  # One-shot, on every `up`: gives the data directory to authentik's uid, so
+  # server and worker never need root. Upstream runs the worker as root for
+  # this (and for the Docker socket). Idempotent; exits when done.
+  # Top level only: authentik creates everything inside as uid 1000, and
+  # without CAP_DAC_READ_SEARCH root here cannot list the directory once it
+  # is 0750 and no longer its own.
+  init:
+    image: ghcr.io/goauthentik/server:2026.8.7@sha256:1675a017c46ba7f4f15333aeafeeb64538c581673bcbcd36af872cdf7de4e7f7
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        chmod 0750 /volumes/data
+        chown 1000:1000 /volumes/data
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    network_mode: none
+    restart: "no"
+    logging: *logging
+    volumes:
+      - type: bind
+        source: /srv/authentik/data
+        target: /volumes/data
+        bind:
+          create_host_path: true
+
+  postgresql:
+    image: docker.io/library/postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    <<: [*hardening, *secrets]
+    # The image's entrypoint starts as root, takes ownership of the data
+    # directory and drops to the postgres user: these capabilities only.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    environment:
+      POSTGRES_DB: authentik
+      POSTGRES_USER: authentik
+      # POSTGRES_PASSWORD comes from the secrets file.
+    healthcheck:
+      test: ["CMD", "pg_isready", "-d", "authentik", "-U", "authentik"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+      start_interval: 2s
+    stop_grace_period: 60s
+    mem_limit: 512m
+    pids_limit: 256
+    networks:
+      backend: {}
+    tmpfs:
+      - /var/run/postgresql:size=1m,uid=70,gid=70,mode=3775,noexec,nosuid,nodev
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    volumes:
+      # The raw data directory. Backups use pg_dump instead (README.md).
+      - type: bind
+        source: /srv/authentik/postgres
+        target: /var/lib/postgresql/data
+        bind:
+          create_host_path: true
+
+  server:
+    image: ghcr.io/goauthentik/server:2026.8.7@sha256:1675a017c46ba7f4f15333aeafeeb64538c581673bcbcd36af872cdf7de4e7f7
+    <<: [*hardening, *secrets]
+    command: server
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      postgresql:
+        condition: service_healthy
+    environment: *authentik-environment
+    healthcheck: &authentik-healthcheck
+      test: ["CMD", "ak", "healthcheck"]
+      interval: 30s
+      timeout: 30s
+      retries: 3
+      # The first start applies every database migration.
+      start_period: 300s
+      start_interval: 5s
+    # authentik keeps its temporary files and metrics in /dev/shm (TMPDIR).
+    shm_size: 512mb
+    stop_grace_period: 30s
+    mem_limit: 1536m
+    pids_limit: 1024
+    networks:
+      backend: {}
+      edge:
+        # A name for this server on the shared edge network that cannot
+        # clash with another project's "server".
+        aliases: [authentik]
+    volumes: &authentik-volumes
+      - type: bind
+        source: /srv/authentik/data
+        target: /data
+        bind:
+          create_host_path: true
+      - type: bind
+        source: /srv/authentik/custom-templates
+        target: /templates
+        read_only: true
+        bind:
+          create_host_path: true
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: edge
+      traefik.http.routers.authentik.rule: Host(`auth.holderhub.net`)
+      traefik.http.routers.authentik.service: authentik
+      traefik.http.services.authentik.loadbalancer.server.port: "9000"
+      # No secure-headers@file: authentik sends X-Frame-Options: DENY and
+      # Referrer-Policy: same-origin itself, stricter than that middleware.
+
+      # Forward authentication for applications on THIS host, through the
+      # embedded outpost: an application opts in with
+      #   traefik.http.routers.<app>.middlewares=authentik@docker
+      # plus a router for Host(`<app host>`) && PathPrefix(`/outpost.goauthentik.io/`)
+      # pointing at the authentik service. Safe only because the ingress drops
+      # aliasing headers (X_authentik_username) and clients' X-Forwarded-*.
+      # Applications on another VM (ip-valet) cannot use it: see README.md.
+      traefik.http.middlewares.authentik.forwardauth.address: http://authentik:9000/outpost.goauthentik.io/auth/traefik
+      traefik.http.middlewares.authentik.forwardauth.trustForwardHeader: "true"
+      # yamllint disable-line rule:line-length
+      traefik.http.middlewares.authentik.forwardauth.authResponseHeaders: X-authentik-username,X-authentik-groups,X-authentik-entitlements,X-authentik-email,X-authentik-name,X-authentik-uid,X-authentik-jwt,X-authentik-meta-jwks,X-authentik-meta-outpost,X-authentik-meta-provider,X-authentik-meta-app,X-authentik-meta-version
+
+      # Optional: let the ingress CrowdSec read authentik's log and ban
+      # addresses that keep failing to sign in. Needs, in the ingress stack's
+      # .env, CROWDSEC_EXTRA_COLLECTIONS=firix/authentik (a community
+      # collection: read it on the CrowdSec hub before trusting it).
+      # crowdsec.enable: "true"
+      # crowdsec.labels.type: authentik
+
+  worker:
+    image: ghcr.io/goauthentik/server:2026.8.7@sha256:1675a017c46ba7f4f15333aeafeeb64538c581673bcbcd36af872cdf7de4e7f7
+    <<: [*hardening, *secrets]
+    command: worker
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      postgresql:
+        condition: service_healthy
+    environment: *authentik-environment
+    healthcheck: *authentik-healthcheck
+    shm_size: 512mb
+    stop_grace_period: 30s
+    mem_limit: 1536m
+    pids_limit: 1024
+    networks:
+      backend: {}
+      # Outbound only (email, webhooks, source syncs); nothing routes in.
+      egress: {}
+    volumes: *authentik-volumes
+
+networks:
+  # Created by the ingress stack. Only the server joins it.
+  edge:
+    external: true
+  # Postgres, server and worker. No route out: Postgres cannot reach the
+  # internet, and nothing outside this project can reach Postgres.
+  backend:
+    internal: true
+  # The worker's way out.
+  egress: {}

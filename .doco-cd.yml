@@ -1,0 +1,9 @@
+# doco-cd deployment settings: https://doco.cd/latest/Deploy-Settings/
+# The branch comes from doco-cd's poll configuration on the host (main).
+name: authentik
+# Only this file: upstream/compose.yml is a reference copy, never deployed.
+compose_files:
+  - compose.yml
+# The first start applies every database migration: about two minutes on a
+# CI runner, more on a small VM. doco-cd's default is 3m.
+timeout: 10m

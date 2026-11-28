@@ -1,0 +1,7 @@
+# Lint tools for CI. Edit this file, then regenerate requirements.txt:
+#   pip-compile --generate-hashes --strip-extras ci/requirements.in
+# Renovate updates both.
+actionlint-py==1.7.12.25
+shellcheck-py==0.11.0.1
+yamllint==1.38.0
+zizmor==1.33.1

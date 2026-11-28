@@ -1,0 +1,16 @@
+# This repository is public. Secrets live on the host only, in
+# /srv/secrets/authentik.env (README.md); nothing like them belongs here.
+.env
+*.env
+secrets/
+# Database dumps and media archives from an import or a restore.
+*.dump
+*.sql
+*.tgz
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

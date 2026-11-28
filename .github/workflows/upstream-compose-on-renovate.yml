@@ -1,0 +1,159 @@
+name: Upstream compose file
+
+# On a Renovate pull request that changes the authentik version, put
+# authentik's own compose.yml for the new version into upstream/compose.yml,
+# so the review shows what changed upstream (README.md, "Upgrading authentik").
+#
+# Only git, curl and grep, and no actions at all: nothing to pin or trust
+# beyond the runner. Commits pushed with the workflow token start no other
+# workflows, except through workflow_dispatch: after its commit the job starts
+# CI that way, so the pull request's required checks report on the new head.
+
+on:
+  pull_request:
+    paths:
+      - compose.yml
+
+# Nothing by default; the job asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  upstream:
+    name: Upstream compose.yml
+    # Renovate branches in this repository only. Pull requests from forks
+    # never run it (and their token could not push anyway).
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'renovate/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # push the upstream file to the Renovate branch
+      actions: write # start CI on the commit it pushed (workflow_dispatch)
+    env:
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+      # The file authentik publishes at docs.goauthentik.io/compose.yml is
+      # lifecycle/container/compose.yml at the release. The release tag has
+      # it for exactly the version in the pull request, as soon as the
+      # release exists; the docs site only ever has the newest release line.
+      # The docs URL is the fallback should the file move.
+      TAG_URL: https://raw.githubusercontent.com/goauthentik/authentik/version/{version}/lifecycle/container/compose.yml
+      DOCS_URL: https://docs.goauthentik.io/compose.yml
+    defaults:
+      run:
+        # bash -eo pipefail
+        shell: bash
+        working-directory: repo
+    steps:
+      - name: Fetch the pull request and its base
+        working-directory: .
+        run: |
+          # The repository is public: reading needs no token.
+          git init -q repo
+          cd repo
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch -q --no-tags --depth 1 origin "$HEAD_SHA" "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+          git checkout -q --detach "$HEAD_SHA"
+
+      - name: Compare authentik versions
+        id: versions
+        run: |
+          # Sets $version to the authentik tag in compose.yml at commit $1.
+          version_in() {
+            local image
+            image=$(git show "$1:compose.yml" | grep -m1 -oE 'ghcr\.io/goauthentik/server:[0-9][^@[:space:]"]*') || true
+            if [ -z "$image" ]; then
+              echo "::error title=No authentik image::No ghcr.io/goauthentik/server:<version> in compose.yml at $1"
+              exit 1
+            fi
+            version=${image##*:}
+          }
+          version_in HEAD
+          new=$version
+          version_in "origin/$BASE_REF"
+          old=$version
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+          if [ "$new" = "$old" ]; then
+            echo "authentik version unchanged ($new): not an authentik upgrade, nothing to fetch." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "authentik $old → $new" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch upstream compose.yml for the new version
+        if: steps.versions.outputs.changed == 'true'
+        env:
+          NEW: ${{ steps.versions.outputs.new }}
+        run: |
+          fetch() {
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --retry 3 --max-time 60 --output upstream/compose.yml "$1"
+          }
+          tag_url=${TAG_URL//\{version\}/$NEW}
+          if ! fetch "$tag_url"; then
+            echo "::warning title=Release tag file not found::$tag_url failed; using $DOCS_URL"
+            fetch "$DOCS_URL"
+          fi
+          upstream=$(grep -m1 -oE 'AUTHENTIK_TAG:-[^}]+' upstream/compose.yml) || true
+          upstream=${upstream#AUTHENTIK_TAG:-}
+          if [ "$upstream" != "$NEW" ]; then
+            msg="Upstream compose.yml is for '${upstream:-unknown}', the pull request for $NEW."
+            msg+=" If it came from the docs site, the docs are not updated yet: re-run this job later."
+            echo "::error title=Upstream file is for another version::$msg"
+            exit 1
+          fi
+
+      - name: Commit if upstream changed
+        if: steps.versions.outputs.changed == 'true'
+        env:
+          NEW: ${{ steps.versions.outputs.new }}
+          OLD: ${{ steps.versions.outputs.old }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add upstream/compose.yml
+          if git diff --cached --quiet; then
+            if git diff --quiet "origin/$BASE_REF" HEAD -- upstream/compose.yml; then
+              echo "Upstream compose.yml did not change from $OLD to $NEW." | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Upstream compose.yml for $NEW is already on this branch." | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
+          # The author Renovate ignores (gitIgnoredAuthors in renovate.json),
+          # so it keeps rebasing the branch; this job then runs again.
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -q -m "Update upstream/compose.yml to authentik $NEW"
+          # The token only ever goes into this one command's header, never
+          # into .git/config. GitHub masks the token, not its base64 form.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" push -q origin "HEAD:refs/heads/$HEAD_REF"
+          # A commit pushed with the workflow token starts no workflow, but a
+          # workflow_dispatch does: run CI on the new head, so the required
+          # checks report on it. The ref goes into JSON, so check it first;
+          # the header comes from a file descriptor, off the command line.
+          if [[ ! $HEAD_REF =~ ^renovate/[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error title=Unexpected branch name::Not starting CI for '$HEAD_REF'"
+            exit 1
+          fi
+          curl --fail --silent --show-error --proto '=https' --retry 3 --max-time 30 \
+            -X POST -H @<(printf 'Authorization: Bearer %s\n' "$GH_TOKEN") \
+            -H 'Accept: application/vnd.github+json' \
+            --data "{\"ref\": \"$HEAD_REF\"}" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches"
+          {
+            echo "Upstream compose.yml changed from $OLD to $NEW: committed to this pull request, and CI started on it. Port what applies to compose.yml."
+            echo
+            echo '````diff'
+            git diff "origin/$BASE_REF" HEAD -- upstream/compose.yml
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"
