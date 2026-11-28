@@ -61,13 +61,16 @@ this repository or in Terraform `user_data`.
 | --- | --- | --- |
 | `POSTGRES_PASSWORD` | yes | Database password: Postgres sets it on first start, authentik reads it through `env://POSTGRES_PASSWORD` |
 | `AUTHENTIK_SECRET_KEY` | yes | Signs sessions and tokens. Changing it signs everyone out. |
-| `AUTHENTIK_BOOTSTRAP_PASSWORD` | first start | Password of `akadmin`. Without it, a new install offers `/if/flow/initial-setup/` to whoever opens the site first (the smoke test checks this). Remove the line after the first sign-in. |
+| `AUTHENTIK_BOOTSTRAP_PASSWORD` | new install, first start | Password of `akadmin`. Without it, a new install offers its setup page to whoever opens the site first (the smoke test checks this). Remove the line after the first sign-in. Not used for an [import](#importing-an-existing-authentik). |
 | `AUTHENTIK_EMAIL__PASSWORD` | if email is set up | See [Email](#email-optional) |
 
-Create it on the VM once, before or after doco-cd's first poll (until it
-exists, Compose refuses to start anything and doco-cd retries). `set -C`
-refuses to overwrite an existing file: a new `POSTGRES_PASSWORD` would no
-longer match the database.
+Create it on the VM once per data disk: it survives VM rebuilds with the
+rest of `/srv`. For a new install, create it before or after doco-cd's first
+poll (until it exists, Compose refuses to start anything and doco-cd retries).
+To bring over an existing authentik, create it as in
+[Importing an existing authentik](#importing-an-existing-authentik) instead.
+`set -C` refuses to overwrite an existing file: a new `POSTGRES_PASSWORD` would
+no longer match the database.
 
 ```bash
 sudo install -d -m 0700 /srv/secrets
@@ -84,9 +87,12 @@ sudo grep BOOTSTRAP /srv/secrets/authentik.env
 ```
 
 Keep a copy of the file in your password manager: Borg holds the database but
-not this file, and a restore needs the same `POSTGRES_PASSWORD` and
-`AUTHENTIK_SECRET_KEY`. Values must not contain `$` (Compose interpolates env
-files); base64 never does.
+not this file, and a restore needs the same `AUTHENTIK_SECRET_KEY`.
+`POSTGRES_PASSWORD` only has to match the Postgres data directory: Postgres
+reads it once, when it initialises an empty `/srv/authentik/postgres`. Never
+change it while that directory exists; a restore into a fresh Postgres can use
+a new one. Values must not contain `$` (Compose interpolates env files); base64
+never does.
 
 `docker compose config` prints the resolved environment, secrets included.
 Use `--quiet`, and never paste its output anywhere.
@@ -97,7 +103,11 @@ The host bootstrap (cloud-infra) owns these; nothing here can do them:
 
 - **`/srv` mounted from the data disk** before Docker starts. Everything in
   `compose.yml` points there, and the secrets file living there means nothing
-  starts on an unmounted `/srv`.
+  starts on an unmounted `/srv`. The disk outlives VM rebuilds, so the secrets
+  file and all state are created once, not per rebuild, provided the disk
+  resource has `prevent_destroy`, the bootstrap formats the disk only when it
+  has no filesystem, and it waits for Terraform to attach the disk before
+  mounting it.
 - **The ingress stack running first**: it creates the `edge` network. Its
   `.env` needs no change for authentik (CrowdSec log parsing is optional, below).
 - **doco-cd** polling this repository's `main`, with **`/srv/secrets/authentik.env`
@@ -108,7 +118,10 @@ The host bootstrap (cloud-infra) owns these; nothing here can do them:
   cloud). The ingress obtains the certificate.
 - **Docker 28+ and Compose 2.30+** (`start_interval`, `env_file` with `required`).
 
-## First deploy
+## First deploy (new install)
+
+To bring over an existing authentik instead, skip this and follow
+[Importing an existing authentik](#importing-an-existing-authentik).
 
 1. Create the secrets file (above), with `AUTHENTIK_BOOTSTRAP_PASSWORD`.
 2. Let doco-cd deploy, or check from the VM:
@@ -122,9 +135,199 @@ The host bootstrap (cloud-infra) owns these; nothing here can do them:
    minutes or more.
 3. Sign in at <https://auth.holderhub.net> as `akadmin` with the bootstrap
    password. Create your own administrator account with MFA, then deactivate
-   `akadmin`.
+   `akadmin`. Deactivate, don't delete: authentik recreates a missing
+   `akadmin`, active and in the `authentik Admins` group.
 4. Remove the `AUTHENTIK_BOOTSTRAP_PASSWORD` line from the secrets file. It
    only takes effect on the first start.
+
+## Importing an existing authentik
+
+To move an existing authentik onto this host instead of starting fresh. The
+procedure was tested end to end, from authentik's own compose file on the old
+side to this stack.
+
+authentik must never start here on an empty database: that would be a new
+install, offering its setup page to whoever opens the site first. So the
+database is restored into Postgres before authentik starts, and no bootstrap
+password is involved.
+
+### Before you start
+
+- **The same authentik version on both sides.** Upgrade the old server to the
+  version in `compose.yml` (2026.8.7 today), following authentik's upgrade
+  notes; if the old one is newer, update `compose.yml` first. authentik only
+  migrates forward.
+- **Postgres 16 or older on the old server**
+  (`docker compose exec postgresql postgres --version`). A dump from a newer
+  Postgres does not restore into 16.
+- **DNS stays on the old server** until the new one is checked. Terraform
+  manages the `auth.holderhub.net` records, so the apply that creates them is
+  the cutover: add them in a later change than the VM, or expect them to move
+  when the VM is created. Records for the name that already exist in
+  Cloudflare outside Terraform must be deleted or `terraform import`ed then.
+- **Downtime** runs from the dump to the DNS switch. Changes made on the old
+  server after the dump would be lost, so its server and worker stay stopped
+  from then on.
+
+### On the old server
+
+In its compose directory. If its `.env` sets `PG_USER` or `PG_DB`, use those
+names instead of `authentik` here.
+
+1. Check that it counts as set up. It must print `true`; anything else, stop:
+   this host would offer its setup page publicly.
+
+   ```bash
+   docker compose exec -T postgresql psql --username authentik --dbname authentik --tuples-only --no-align --command "select flags->>'setup' from authentik_tenants_tenant where schema_name = 'public'"
+   ```
+
+2. Stop authentik, keeping Postgres running:
+
+   ```bash
+   docker compose stop server worker
+   ```
+
+3. Dump the database and archive the media:
+
+   ```bash
+   (umask 077; docker compose exec -T postgresql pg_dump --username authentik --format custom authentik > authentik.dump)
+   ```
+
+   ```bash
+   (umask 077; sudo tar -czf - -C data . > authentik-data.tgz)
+   ```
+
+   If the old compose file still mounts `./media` rather than `./data`, archive
+   that directory as `media` instead: `sudo tar -czf - media > authentik-data.tgz`.
+
+4. Note the secret key, the value after `=`:
+
+   ```bash
+   grep '^AUTHENTIK_SECRET_KEY=' .env
+   ```
+
+5. Copy both files to the new VM:
+
+   ```bash
+   scp authentik.dump authentik-data.tgz admin@<new VM>:
+   ```
+
+The dump holds every user's password hash and authentik's private keys: keep
+it off shared storage and out of any repository (this one ignores `*.dump`
+and `*.tgz`), and delete every copy when done.
+
+### On the new VM
+
+Over SSH, in the directory holding the two files.
+
+1. Stop doco-cd for the duration. Otherwise it may start authentik on the
+   empty database, or restart it in the middle of the restore. Its container
+   name comes from the host bootstrap (`docker ps` shows it):
+
+   ```bash
+   docker stop doco-cd
+   ```
+
+2. Create the secrets file: the old secret key, a new database password, no
+   bootstrap password. Paste the key without quotes; if it contains `$`, write
+   each one as `$$` in the file.
+
+   ```bash
+   sudo install -d -m 0700 /srv/secrets
+   ```
+
+   ```bash
+   read -rsp 'AUTHENTIK_SECRET_KEY: ' OLD_KEY; echo
+   ```
+
+   ```bash
+   printf '%s\n' "$OLD_KEY" | sudo sh -c 'set -C; umask 077; read -r key; { echo "POSTGRES_PASSWORD=$(openssl rand -base64 36 | tr -d "\n")"; echo "AUTHENTIK_SECRET_KEY=$key"; } > /srv/secrets/authentik.env'; unset OLD_KEY
+   ```
+
+3. Fetch this repository's compose file, to run the stack by hand until
+   doco-cd takes over. Same project and container names as doco-cd's, so
+   doco-cd adopts the containers instead of replacing them.
+
+   ```bash
+   curl -fsSLo /tmp/authentik-compose.yml https://raw.githubusercontent.com/PatrickH298/authentik-server/main/compose.yml
+   ```
+
+4. Start Postgres alone. It initialises an empty `authentik` database.
+
+   ```bash
+   docker compose -f /tmp/authentik-compose.yml up -d --wait postgresql
+   ```
+
+5. Restore the dump, all or nothing:
+
+   ```bash
+   docker exec -i authentik-postgresql-1 pg_restore --username authentik --dbname authentik --no-owner --role authentik --single-transaction < authentik.dump
+   ```
+
+6. Check the restored database counts as set up (`true`), as on the old server:
+
+   ```bash
+   docker exec authentik-postgresql-1 psql --username authentik --dbname authentik --tuples-only --no-align --command "select flags->>'setup' from authentik_tenants_tenant where schema_name = 'public'"
+   ```
+
+7. Put the media in place, owned by authentik's uid:
+
+   ```bash
+   sudo install -d -m 0750 -o 1000 -g 1000 /srv/authentik/data
+   ```
+
+   ```bash
+   sudo tar -xzf authentik-data.tgz -C /srv/authentik/data && sudo chown -R 1000:1000 /srv/authentik/data
+   ```
+
+8. Start the rest and wait until it is healthy:
+
+   ```bash
+   docker compose -f /tmp/authentik-compose.yml up -d --wait
+   ```
+
+9. Hand over to doco-cd:
+
+   ```bash
+   docker start doco-cd
+   ```
+
+10. Test before switching DNS, from your own machine:
+
+    ```bash
+    curl --resolve auth.holderhub.net:443:<new VM IPv4> https://auth.holderhub.net/-/health/ready/
+    ```
+
+    With the ingress's wildcard certificate this works before DNS moves;
+    without it, Traefik can only get a certificate once DNS points here (add
+    `-k` until then). To sign in before the switch, add the name to your
+    machine's hosts file. Your existing accounts and passwords work.
+
+11. Switch DNS, then delete `authentik.dump`, `authentik-data.tgz` and
+    `/tmp/authentik-compose.yml` on both hosts.
+
+**If authentik already started here on an empty database** (the secrets file
+existed before the import): stop doco-cd and then
+`docker stop authentik-server-1 authentik-worker-1`. Put the old
+`AUTHENTIK_SECRET_KEY` in the secrets file in place of the new one, and remove
+any `AUTHENTIK_BOOTSTRAP_PASSWORD` line (`sudoedit /srv/secrets/authentik.env`;
+leave `POSTGRES_PASSWORD` alone). Replace the empty database, then continue
+from step 3. Step 8 recreates the server and worker with the changed secrets.
+
+```bash
+docker exec authentik-postgresql-1 dropdb --username authentik authentik && docker exec authentik-postgresql-1 createdb --username authentik --owner authentik authentik
+```
+
+**After the import:**
+
+- If the old install had no `akadmin` (deleted or renamed), authentik
+  recreates one: active, in `authentik Admins`, without a usable password.
+  Deactivate it.
+- Outposts on other hosts reconnect through the host name, with their
+  existing tokens, once DNS moves. A *Local Docker connection* integration
+  (the old server's Docker socket) has no socket here: delete it under
+  **Outposts → Integrations** once no outpost depends on it.
+- Keep the old server's data until you are satisfied, then shut it down.
 
 ## State and backups
 
@@ -153,11 +356,14 @@ postgresql_databases:
 The dump runs over Postgres's local socket inside the container, so it needs
 no password and no published port. The smoke test runs the same `pg_dump`.
 
-**Restoring onto an empty data disk**: put the secrets file back, restore
-`/srv/authentik/data` and `custom-templates` from Borg (ownership is kept), let
-doco-cd start the stack (Postgres initialises an empty database), stop
-`authentik-server-1` and `authentik-worker-1`, run `borgmatic restore`, then
-start them again.
+**Restoring onto an empty data disk** works like an
+[import](#importing-an-existing-authentik), with Borg in place of the old
+server, and for the same reason never lets authentik start on an empty
+database: stop doco-cd, put the secrets file back from your password manager,
+start Postgres alone (import steps 3 and 4), restore the database with
+`borgmatic restore --archive latest` and `/srv/authentik/data` and
+`custom-templates` with `borgmatic extract` (ownership is kept), then start
+the rest and doco-cd (import steps 8 and 9).
 
 ## Upgrading authentik
 

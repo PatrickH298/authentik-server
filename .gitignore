@@ -3,6 +3,10 @@
 .env
 *.env
 secrets/
+# Database dumps and media archives from an import or a restore.
+*.dump
+*.sql
+*.tgz
 
 # Editors and OS
 .DS_Store
