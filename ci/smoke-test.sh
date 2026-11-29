@@ -180,7 +180,7 @@ dump_bytes=$(docker exec authentik-postgresql-1 pg_dump --username authentik --f
 [ "$dump_bytes" -gt 100000 ] || fail "pg_dump produced only $dump_bytes bytes"
 pass "pg_dump through docker exec: $dump_bytes bytes"
 
-# --- re-deploy, as doco-cd does on every change ----------------------------------
+# --- re-deploy, as stack-sync does on every change -------------------------------
 docker compose up -d --wait --wait-timeout 300
 [ "$(docker inspect -f '{{.State.ExitCode}}' authentik-init-1)" = 0 ] || fail "init failed on the second start"
 pass "second start: init idempotent, every service healthy"

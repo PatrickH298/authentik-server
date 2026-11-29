@@ -1,5 +1,6 @@
 # authentik on the authentik VM, behind the Traefik + CrowdSec ingress stack
-# (PatrickH298/traefik-crowdsec). doco-cd deploys this file from main.
+# (PatrickH298/traefik-crowdsec). stack-sync (PatrickH298/cloud-infra) deploys
+# this file from main.
 #
 # Adapted from authentik's published compose file, kept unmodified beside it
 # in upstream/compose.yml. The differences are deliberate and survive every
@@ -26,10 +27,10 @@ x-logging: &logging
     max-file: "5"
 
 x-secrets: &secrets
-  # Read by Compose when it creates the containers: on the host, by doco-cd,
-  # which must have this file mounted at the same path. It lives on the data
-  # disk, so if /srv is not mounted, nothing starts (and Postgres cannot
-  # initialise an empty database on the system disk). Contents: README.md.
+  # Read by Compose when it creates the containers, on the host (stack-sync
+  # runs Compose there). It lives on the data disk, so if /srv is not mounted,
+  # nothing starts (and Postgres cannot initialise an empty database on the
+  # system disk). Contents: README.md.
   env_file:
     - path: /srv/secrets/authentik.env
       required: true
