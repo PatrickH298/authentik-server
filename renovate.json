@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Images are pinned by tag and digest; Renovate keeps both current. Nothing merges itself: merging to main deploys (doco-cd), so every update waits for your review. README.md, 'Upgrading authentik'.",
+  "description": "Images are pinned by tag and digest; Renovate keeps both current. Nothing merges itself: merging to main deploys (stack-sync, in cloud-infra), so every update waits for your review. README.md, 'Upgrading authentik'.",
   "extends": [
     "config:recommended",
     "helpers:pinGitHubActionDigests"

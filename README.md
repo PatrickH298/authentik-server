@@ -5,9 +5,10 @@ worker and PostgreSQL, behind the Traefik + CrowdSec ingress stack
 ([traefik-crowdsec](https://github.com/PatrickH298/traefik-crowdsec)) at
 **<https://auth.holderhub.net>**.
 
-This repository is the deployed state. doco-cd on the VM polls `main` and
-applies `compose.yml`; Renovate opens a pull request for every image update;
-merging deploys it. The repository is **public**: it holds no secrets, and
+This repository is the deployed state. stack-sync on the VM
+([cloud-infra](https://github.com/PatrickH298/cloud-infra)) fetches `main`
+every 3 minutes and applies `compose.yml`; Renovate opens a pull request for
+every image update; merging deploys it. The repository is **public**: it holds no secrets, and
 must never hold one.
 
 ```
@@ -22,9 +23,8 @@ must never hold one.
 
 | Path | What it is | Who changes it |
 | --- | --- | --- |
-| `compose.yml` | The file doco-cd deploys, adapted for this setup | Renovate (image tags and digests), you (everything else) |
+| `compose.yml` | The file stack-sync deploys, adapted for this setup | Renovate (image tags and digests), you (everything else) |
 | `upstream/compose.yml` | authentik's published compose file for the version in `compose.yml`, unmodified | The upstream workflow, on version-bump pull requests |
-| `.doco-cd.yml` | doco-cd deployment settings: project name, compose file, timeout | You |
 | `.github/workflows/upstream-compose-on-renovate.yml` | Puts upstream's file for the new version into Renovate pull requests | You |
 | `.github/workflows/ci.yml` | Lint, static checks of `compose.yml`, and a smoke test that starts the stack and checks its security properties | You |
 | `ci/` | The compose checks, the smoke test, and the lint tools' pinned versions and hashes | You, Renovate |
@@ -38,7 +38,7 @@ differences on every upgrade.
 | Upstream | Here | Why |
 | --- | --- | --- |
 | `${AUTHENTIK_TAG:-…}` image tags | Tag and digest, updated by Renovate | Reproducible, reviewable updates |
-| Named volume for Postgres, `./data` and `./custom-templates` beside the compose file | Bind mounts under `/srv/authentik` on the data disk | Survives a VM rebuild. doco-cd checks out every revision into a new directory, so relative paths would lose the data at the next deploy. |
+| Named volume for Postgres, `./data` and `./custom-templates` beside the compose file | Bind mounts under `/srv/authentik` on the data disk | Survives a VM rebuild. The checkout stack-sync deploys from is on the system disk and is recreated with the VM, so relative paths would lose the data. |
 | `.env` file and `${VAR}` placeholders | `env_file: /srv/secrets/authentik.env` on every service; no placeholders; non-secret settings written out | Public repository; the only secret store is the host. authentik reads the database password from `POSTGRES_PASSWORD` (`env://`), so it is stored once. |
 | Ports 9000 and 9443 published | No published ports; the server joins `edge` with the alias `authentik` | Nothing reaches authentik around CrowdSec, and nobody can forge `X-Forwarded-For` |
 | authentik trusts `X-Forwarded-For` from every private range | Only from Traefik's fixed addresses on `edge` (`172.30.255.2`, `fd27:5cba:a08c:1::2`) | Any other container on `edge` could claim any client address |
@@ -65,8 +65,9 @@ this repository or in Terraform `user_data`.
 | `AUTHENTIK_EMAIL__PASSWORD` | if email is set up | See [Email](#email-optional) |
 
 Create it on the VM once per data disk: it survives VM rebuilds with the
-rest of `/srv`. For a new install, create it before or after doco-cd's first
-poll (until it exists, Compose refuses to start anything and doco-cd retries).
+rest of `/srv`. For a new install, create it before or after stack-sync's
+first run (until it exists, Compose refuses to start anything and stack-sync
+retries every 3 minutes).
 To bring over an existing authentik, create it as in
 [Importing an existing authentik](#importing-an-existing-authentik) instead.
 `set -C` refuses to overwrite an existing file: a new `POSTGRES_PASSWORD` would
@@ -110,10 +111,10 @@ The host bootstrap (cloud-infra) owns these; nothing here can do them:
   mounting it.
 - **The ingress stack running first**: it creates the `edge` network. Its
   `.env` needs no change for authentik (CrowdSec log parsing is optional, below).
-- **doco-cd** polling this repository's `main`, with **`/srv/secrets/authentik.env`
-  mounted read-only at the same path** in the doco-cd container. Compose reads
-  `env_file` where it runs, which is inside doco-cd; the bind mounts, by
-  contrast, are resolved by Docker on the host and need nothing.
+- **stack-sync** deploying this repository's `main` (cloud-infra's
+  `hosts/authentik/stacks.json`, with a 15-minute `wait_timeout` for the first
+  start's migrations). It runs Compose on the host, so `env_file` and the bind
+  mounts are read from the host's `/srv` directly.
 - **DNS**: `auth.holderhub.net` A and AAAA records to the VM (Cloudflare, grey
   cloud). The ingress obtains the certificate.
 - **Docker 28+ and Compose 2.30+** (`start_interval`, `env_file` with `required`).
@@ -124,7 +125,7 @@ To bring over an existing authentik instead, skip this and follow
 [Importing an existing authentik](#importing-an-existing-authentik).
 
 1. Create the secrets file (above), with `AUTHENTIK_BOOTSTRAP_PASSWORD`.
-2. Let doco-cd deploy, or check from the VM:
+2. Let stack-sync deploy (`sudo stack-sync status`), or check from the VM:
 
    ```bash
    docker ps --filter label=com.docker.compose.project=authentik --format 'table {{.Names}}\t{{.Status}}'
@@ -220,12 +221,12 @@ and `*.tgz`), and delete every copy when done.
 
 Over SSH, in the directory holding the two files.
 
-1. Stop doco-cd for the duration. Otherwise it may start authentik on the
-   empty database, or restart it in the middle of the restore. Its container
-   name comes from the host bootstrap (`docker ps` shows it):
+1. Pause stack-sync for the duration. Otherwise it may start authentik on
+   the empty database, or restart it in the middle of the restore. The pause
+   survives reboots; running containers are not touched:
 
    ```bash
-   docker stop doco-cd
+   sudo stack-sync pause importing authentik
    ```
 
 2. Create the secrets file: the old secret key, a new database password, no
@@ -245,8 +246,8 @@ Over SSH, in the directory holding the two files.
    ```
 
 3. Fetch this repository's compose file, to run the stack by hand until
-   doco-cd takes over. Same project and container names as doco-cd's, so
-   doco-cd adopts the containers instead of replacing them.
+   stack-sync takes over. Same project and container names as stack-sync's,
+   so stack-sync adopts the containers instead of replacing them.
 
    ```bash
    curl -fsSLo /tmp/authentik-compose.yml https://raw.githubusercontent.com/PatrickH298/authentik-server/main/compose.yml
@@ -286,10 +287,10 @@ Over SSH, in the directory holding the two files.
    docker compose -f /tmp/authentik-compose.yml up -d --wait
    ```
 
-9. Hand over to doco-cd:
+9. Hand over to stack-sync:
 
    ```bash
-   docker start doco-cd
+   sudo stack-sync resume
    ```
 
 10. Test before switching DNS, from your own machine:
@@ -307,7 +308,7 @@ Over SSH, in the directory holding the two files.
     `/tmp/authentik-compose.yml` on both hosts.
 
 **If authentik already started here on an empty database** (the secrets file
-existed before the import): stop doco-cd and then
+existed before the import): pause stack-sync and then
 `docker stop authentik-server-1 authentik-worker-1`. Put the old
 `AUTHENTIK_SECRET_KEY` in the secrets file in place of the new one, and remove
 any `AUTHENTIK_BOOTSTRAP_PASSWORD` line (`sudoedit /srv/secrets/authentik.env`;
@@ -359,11 +360,11 @@ no password and no published port. The smoke test runs the same `pg_dump`.
 **Restoring onto an empty data disk** works like an
 [import](#importing-an-existing-authentik), with Borg in place of the old
 server, and for the same reason never lets authentik start on an empty
-database: stop doco-cd, put the secrets file back from your password manager,
+database: pause stack-sync, put the secrets file back from your password manager,
 start Postgres alone (import steps 3 and 4), restore the database with
 `borgmatic restore --archive latest` and `/srv/authentik/data` and
 `custom-templates` with `borgmatic extract` (ownership is kept), then start
-the rest and doco-cd (import steps 8 and 9).
+the rest and resume stack-sync (import steps 8 and 9).
 
 ## Upgrading authentik
 
@@ -401,7 +402,7 @@ Before merging:
 - [ ] Commit your changes to `compose.yml` on the Renovate branch. Renovate keeps managing the branch after the workflow's commit (`gitIgnoredAuthors`), and if it rebases, the workflow commits again.
 - [ ] Check CI on the pull request's latest commit: `Compose config` catches a port, placeholder or socket copied from upstream, and the smoke test boots the new version with this repository's hardening.
 - [ ] For a new release line, confirm last night's borgmatic backup succeeded.
-- [ ] Merge. doco-cd deploys within its polling interval.
+- [ ] Merge. stack-sync deploys within about 3 minutes.
 - [ ] Sign in, check the version in the admin interface, and check whatever relies on authentik.
 
 `Lint`, `Compose config` and `Smoke test` work as required status checks.
@@ -454,8 +455,8 @@ alone for `X-Forwarded-For`.
 
 ## Day to day
 
-doco-cd owns the deployment: change things through pull requests. On the VM,
-for looking:
+stack-sync owns the deployment: change things through pull requests. On the
+VM, for looking:
 
 ```bash
 docker logs --tail 100 authentik-server-1
@@ -489,7 +490,7 @@ upstream workflow pushes:
   read-only root filesystems, no capabilities, no Docker socket, no published
   ports; authentik as uid 1000; only the server on `edge`; Postgres without a
   route out; `X-Forwarded-For` believed from Traefik's addresses only, over IPv4 and IPv6; initial
-  setup closed; `pg_dump` working; and a second start (as doco-cd does on every
+  setup closed; `pg_dump` working; and a second start (as stack-sync does on every
   deploy) succeeding.
 
 Actions are pinned by commit SHA and the lint tools by hash; Renovate keeps
