@@ -494,4 +494,6 @@ upstream workflow pushes:
   deploy) succeeding.
 
 Actions are pinned by commit SHA and the lint tools by hash; Renovate keeps
-them current in one grouped pull request.
+them current in one grouped pull request, which merges itself once the
+required checks pass (a major update waits for your review). No image update
+merges itself.

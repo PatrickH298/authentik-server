@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Images are pinned by tag and digest; Renovate keeps both current. Nothing merges itself: merging to main deploys (stack-sync, in cloud-infra), so every update waits for your review. README.md, 'Upgrading authentik'.",
+  "description": "Images are pinned by tag and digest; Renovate keeps both current. No image update merges itself: merging to main deploys (stack-sync, in cloud-infra), so each waits for your review. CI-only tooling merges itself once the required checks pass, major updates excepted: it deploys nothing. README.md, 'Upgrading authentik'.",
   "extends": [
     "config:recommended",
     "helpers:pinGitHubActionDigests"
@@ -30,6 +30,12 @@
       "description": "CI-only tooling cannot affect the deployed stack: one grouped pull request",
       "matchManagers": ["github-actions", "pip-compile"],
       "groupName": "CI tooling"
+    },
+    {
+      "description": "CI tooling deploys nothing, so it merges itself once the required checks pass; a major update waits for a review",
+      "matchManagers": ["github-actions", "pip-compile"],
+      "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
+      "automerge": true
     }
   ]
 }
