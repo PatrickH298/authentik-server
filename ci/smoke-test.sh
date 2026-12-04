@@ -176,11 +176,21 @@ if [ "$SMOKE_IPV6" = "true" ]; then
   check_trust v6 "$server_v6" "$TRAEFIK_IPV6" "$OTHER_IPV6"
 fi
 
+# The bootstrap password marks a new install as set up. Since 2026.11 each
+# server process keeps the setting in memory for 15 s
+# (AUTHENTIK_CACHE__TIMEOUT_SYSTEM_SETTINGS), then answers once more from the
+# old copy while it refreshes it: a process that read it before the bootstrap
+# still sends / to /setup for a while. So ask until a minute has passed; a
+# setup page still open then fails.
 from=("${traefik_from[@]}")
-root=$(probe authentik /)
+waited=0
+while root=$(probe authentik /); [[ $root == "302 /setup"* ]] && [ "$waited" -lt 60 ]; do
+  sleep 2
+  waited=$((waited + 2))
+done
 case $root in
-  "302 /setup"*) fail "initial setup is open despite AUTHENTIK_BOOTSTRAP_PASSWORD" ;;
-  "302 "*) pass "initial setup closed: / redirects to ${root#302 }" ;;
+  "302 /setup"*) fail "initial setup is still open ${waited} s later, despite AUTHENTIK_BOOTSTRAP_PASSWORD" ;;
+  "302 "*) pass "initial setup closed: / redirects to ${root#302 } (after ${waited} s)" ;;
   *) fail "unexpected answer for /: $root" ;;
 esac
 
