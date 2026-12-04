@@ -46,6 +46,11 @@ x-authentik-environment: &authentik-environment
   # (traefik-crowdsec compose.yaml). authentik's default trusts every
   # private range, which would include any other container on "edge".
   AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS: 172.30.255.2/32,fd27:5cba:a08c:1::2/128
+  # The address authentik builds its links with: the router's host below.
+  # authentik 2026.11 refuses to start without a base URL. authentik copies
+  # this value into the Base URL system setting only while that setting is
+  # empty, so once set, change it under System > Settings, not here.
+  AUTHENTIK_WEB__BASE_URL: https://auth.holderhub.net
   AUTHENTIK_DISABLE_STARTUP_ANALYTICS: "true"
   AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
 

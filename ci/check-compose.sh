@@ -64,5 +64,13 @@ check "server and worker not run as root" \
   '.services | to_entries[] | select((.key == "server" or .key == "worker") and ((.value.user // "") | test("^(root|0)(:|$)"))) | .key'
 check "only the server joins edge" \
   '.services | to_entries[] | select(.key != "server" and ((.value.networks // {}) | has("edge"))) | .key'
+# authentik copies the base URL into its settings once, so a wrong one stays
+# wrong after this file is fixed (README.md, "Base URL").
+check "server and worker have the router's host as AUTHENTIK_WEB__BASE_URL" \
+  '.services as $s
+   | ($s.server.labels["traefik.http.routers.authentik.rule"] // "" | capture("Host\\(`(?<host>[^`]+)`\\)").host // "(no host)") as $host
+   | ("server", "worker")
+   | select(($s[.].environment.AUTHENTIK_WEB__BASE_URL // "") != "https://\($host)")
+   | "\(.): \($s[.].environment.AUTHENTIK_WEB__BASE_URL // "unset"), expected https://\($host)"'
 
 exit "$status"

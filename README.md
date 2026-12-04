@@ -435,6 +435,24 @@ ip-valet VM instead (`ghcr.io/goauthentik/proxy`, with an outpost token from
 this authentik in that VM's secrets), and point ip-valet's forward-auth
 middleware at it.
 
+## Base URL
+
+authentik builds the links it generates from its **Base URL** setting, and
+2026.11 and later refuse to start without one. `compose.yml` sets
+`AUTHENTIK_WEB__BASE_URL` to `https://auth.holderhub.net`, the router's host,
+on the server and the worker.
+
+authentik copies that value into the setting only while the setting is
+empty: on a new install, or on the first start of an install that had none.
+After that the variable does nothing. A value set earlier in the admin
+interface stays, so check it there (**System → Settings**). To move authentik
+to another host name, change the setting there, then the router's host and
+this variable to match.
+
+`Compose config` checks that the variable is the router's host, on both
+services: a wrong value would be copied once and then stay. The smoke test
+checks that the setting holds it after the first start.
+
 ## Email (optional)
 
 Not configured yet. To send email (recovery, notifications), add the
@@ -483,12 +501,13 @@ upstream workflow pushes:
   digest; no interpolation; no published ports; state only under
   `/srv/authentik`; no Docker socket; read-only, no capabilities and
   `no-new-privileges` on every service; nothing privileged; server and worker
-  not root; only the server on `edge`. It names the exact key that breaks a rule.
+  not root; only the server on `edge`; the base URL is the router's host. It
+  names the exact key that breaks a rule.
 - **Smoke test** (`ci/smoke-test.sh`): starts `compose.yml` as deployed, on a
   runner with throwaway secrets and an `edge` network addressed like the
-  ingress's, and checks every service healthy and the reported version;
-  read-only root filesystems, no capabilities, no Docker socket, no published
-  ports; authentik as uid 1000; only the server on `edge`; Postgres without a
+  ingress's, and checks every service healthy and the reported version; the
+  Base URL setting; read-only root filesystems, no capabilities, no Docker
+  socket, no published ports; authentik as uid 1000; only the server on `edge`; Postgres without a
   route out; `X-Forwarded-For` believed from Traefik's addresses only, over IPv4 and IPv6; initial
   setup closed; `pg_dump` working; and a second start (as stack-sync does on every
   deploy) succeeding.

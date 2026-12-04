@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Starts compose.yml exactly as deployed and checks what README.md promises:
-# no root, no capabilities, read-only filesystems, no published ports, only
-# the server on "edge", X-Forwarded-For trusted from Traefik alone, Postgres
-# without a route out, initial setup closed, idempotent re-deploys, and
-# pg_dump working for backups.
+# the Base URL setting, no root, no capabilities, read-only filesystems, no
+# published ports, only the server on "edge", X-Forwarded-For trusted from
+# Traefik alone, Postgres without a route out, initial setup closed,
+# idempotent re-deploys, and pg_dump working for backups.
 #
 # CI only. It creates /srv/secrets/authentik.env and /srv/authentik with
 # throwaway values, and removes the stack and those directories at the end:
@@ -84,6 +84,15 @@ logs_server() { docker compose logs --no-log-prefix server 2>&1; }
 logs=$(logs_server)
 grep -q "\"version\":\"$tag\"" <<<"$logs" || fail "server does not report version $tag"
 pass "server reports version $tag"
+
+# authentik fills its Base URL setting from AUTHENTIK_WEB__BASE_URL while the
+# setting is empty. 2026.11 and later refuse to start without one, and keep it
+# in their own table; 2026.8 kept it in the tenant row.
+sql() { docker exec authentik-postgresql-1 psql --username authentik --dbname authentik --tuples-only --no-align --command "$1"; }
+base_url=$(sql "select base_url from authentik_admin_systemsettings" 2>/dev/null) \
+  || base_url=$(sql "select base_url from authentik_tenants_tenant where schema_name = 'public'")
+[ "$base_url" = "https://auth.holderhub.net" ] || fail "the Base URL setting is '$base_url', expected https://auth.holderhub.net"
+pass "Base URL setting: $base_url"
 
 # --- privileges -------------------------------------------------------------------
 for svc in postgresql server worker; do
