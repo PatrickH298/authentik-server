@@ -2,8 +2,9 @@
 # Starts compose.yml exactly as deployed and checks what README.md promises:
 # the Base URL setting, no root, no capabilities, read-only filesystems, no
 # published ports, only the server on "edge", X-Forwarded-For trusted from
-# Traefik alone, Postgres without a route out, initial setup closed,
-# idempotent re-deploys, and pg_dump working for backups.
+# Traefik alone, Postgres without a route out, initial setup closed, failed
+# sign-ins getting the client banned by the ingress's CrowdSec, idempotent
+# re-deploys, and pg_dump working for backups.
 #
 # CI only. It creates /srv/secrets/authentik.env and /srv/authentik with
 # throwaway values, and removes the stack and those directories at the end:
@@ -37,9 +38,11 @@ cleanup() {
     docker compose ps -a || true
     docker compose logs --no-color --tail 150 || true
   fi
+  docker rm -f authentik-smoke-crowdsec authentik-smoke-crowdsec-staging >/dev/null 2>&1 || true
   docker compose down --remove-orphans >/dev/null 2>&1 || true
   docker network rm edge >/dev/null 2>&1 || true
   sudo rm -rf /srv/authentik /srv/secrets
+  if [ -n "${work:-}" ]; then sudo rm -rf "$work"; fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -193,6 +196,132 @@ case $root in
   "302 "*) pass "initial setup closed: / redirects to ${root#302 } (after ${waited} s)" ;;
   *) fail "unexpected answer for /: $root" ;;
 esac
+
+# --- CrowdSec: failed sign-ins get the client banned ---------------------------
+# On the authentik VM, the ingress's CrowdSec reads this server's log (the
+# crowdsec.* labels in compose.yml) with the parser and scenarios that
+# traefik-crowdsec loads through overlays/crowdsec-authentik.yaml. Fail
+# sign-ins through the real login flow, then replay the server's log through
+# that CrowdSec image and those files, both taken from the ingress's main
+# branch: an authentik release that changes what it logs fails here, on its
+# upgrade pull request, instead of silently ending the bans.
+# INGRESS_RAW: another copy of the ingress repository, such as a branch's.
+ingress_raw=${INGRESS_RAW:-https://raw.githubusercontent.com/PatrickH298/traefik-crowdsec/main}
+fetch() { curl --fail --silent --show-error --proto '=https' --retry 3 --max-time 60 "$@"; }
+work=$(mktemp -d)
+mkdir -p "$work/vendored"
+ingress_compose=$(fetch "$ingress_raw/compose.yaml")
+crowdsec_image=$(grep -m1 -oE 'crowdsecurity/crowdsec:[^[:space:]]+' <<<"$ingress_compose") \
+  || fail "no CrowdSec image in the ingress's compose.yaml"
+for file in authentik-logs.yaml authentik-bf.yaml SHA256SUMS; do
+  fetch -o "$work/vendored/$file" "$ingress_raw/crowdsec/authentik/$file"
+done
+(cd "$work/vendored" && sha256sum --check --strict --quiet SHA256SUMS) \
+  || fail "the ingress's vendored CrowdSec files do not match its SHA256SUMS"
+pass "the ingress's CrowdSec ($crowdsec_image) and its vendored firix/authentik files"
+
+# One failed sign-in per username, walking the login flow as the web
+# interface does, from Traefik's addresses with the given client in
+# X-Forwarded-For. Prints the challenge each attempt ends on.
+login_py='
+import http.client, json, sys, time
+client, usernames = sys.argv[1], sys.argv[2:]
+flow = "/api/v3/flows/executor/default-authentication-flow/?query=next%3D%2F"
+def request(cookies, method, path, body=None, tries=15):
+    headers = {"Host": "auth.holderhub.net", "X-Forwarded-Proto": "https",
+               "X-Forwarded-For": client, "Content-Type": "application/json",
+               "Accept": "application/json", "Origin": "https://auth.holderhub.net"}
+    if cookies:
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+    c = http.client.HTTPConnection("authentik", 9000, timeout=20)
+    c.request(method, path, body=None if body is None else json.dumps(body), headers=headers)
+    r = c.getresponse()
+    for k, v in r.getheaders():
+        if k.lower() == "set-cookie":
+            name, value = v.split(";", 1)[0].split("=", 1)
+            cookies[name] = value
+    data = r.read()
+    # A submission is answered with a redirect to fetch the next challenge.
+    if r.status in (301, 302, 303) and r.getheader("Location"):
+        return request(cookies, "GET", r.getheader("Location"))
+    try:
+        if r.status < 500:
+            return json.loads(data)
+    except ValueError:
+        pass
+    # While a backend worker restarts, the server answers with its HTML
+    # "starting" page: wait and ask again.
+    if tries > 1:
+        time.sleep(2)
+        return request(cookies, method, path, body, tries - 1)
+    sys.exit(f"{method} {path}: {r.status} {data[:200]!r}")
+for username in usernames:
+    cookies = {}
+    request(cookies, "GET", flow)
+    challenge = request(cookies, "POST", flow, {"component": "ak-stage-identification", "uid_field": username})
+    if challenge.get("component") == "ak-stage-password":
+        challenge = request(cookies, "POST", flow, {"component": "ak-stage-password", "password": "wrong-password"})
+    print(username, challenge.get("component"), json.dumps(challenge.get("response_errors", {})))
+'
+login_failures() { # <client address> <username>...
+  docker run --rm --network edge "${traefik_from[@]}" --entrypoint python "$image" -c "$login_py" "$@"
+}
+attacker=203.0.113.50 # wrong passwords for a real user
+prober=198.51.100.60  # usernames that do not exist
+attempts=$(login_failures "$attacker" akadmin akadmin akadmin akadmin akadmin akadmin)
+attempts+=$'\n'$(login_failures "$prober" admin root alice bob carol dave)
+[ "$(grep -c 'ak-stage-password .*"invalid"' <<<"$attempts")" = 12 ] \
+  || fail "expected 12 refused passwords, got: $attempts"
+pass "12 sign-ins refused through the login flow"
+
+sleep 2
+logs_server > "$work/server.log"
+failed_by=$(jq -Rr 'fromjson? | select(.action == "login_failed") | .client_ip' "$work/server.log" | sort | uniq -c)
+failed_count() { awk -v ip="$1" '$2 == ip { print $1 }' <<<"$failed_by"; }
+if [ "$(failed_count "$attacker")" != 6 ] || [ "$(failed_count "$prober")" != 6 ]; then
+  fail "authentik did not log 6 login_failed events for each client: $failed_by"
+fi
+pass "authentik logs each failure with the client's address, not Traefik's"
+
+# CrowdSec as the ingress runs it, minus the image's start script, which
+# would fetch hub updates: its staged configuration, the two vendored files
+# where the overlay mounts them, and the log read once from a file.
+docker create --name authentik-smoke-crowdsec-staging "$crowdsec_image" >/dev/null
+docker cp -q authentik-smoke-crowdsec-staging:/staging/etc/crowdsec "$work/etc"
+docker cp -q authentik-smoke-crowdsec-staging:/staging/var/lib/crowdsec "$work/var"
+docker rm authentik-smoke-crowdsec-staging >/dev/null
+cp "$work/vendored/authentik-logs.yaml" "$work/etc/parsers/s01-parse/firix-authentik-logs.yaml"
+cp "$work/vendored/authentik-bf.yaml" "$work/etc/scenarios/firix-authentik-bf.yaml"
+printf '%s\n' 'source: file' 'filenames: [/logs/server.log]' 'mode: cat' 'labels:' '  type: authentik' \
+  > "$work/etc/acquis.d/authentik-smoke.yaml"
+docker run -d --name authentik-smoke-crowdsec --network none \
+  -v "$work/etc:/etc/crowdsec" -v "$work/var:/var/lib/crowdsec" -v "$work/server.log:/logs/server.log:ro" \
+  --entrypoint sh "$crowdsec_image" \
+  -c 'cscli machines add smoke --auto --force >/dev/null && exec crowdsec -c /etc/crowdsec/config.yaml' >/dev/null
+cscli() { docker exec authentik-smoke-crowdsec cscli "$@"; }
+decisions='null'
+for _ in $(seq 1 45); do
+  decisions=$(cscli decisions list -o json 2>/dev/null || echo null)
+  jq -e --arg a "$attacker" --arg p "$prober" \
+    '[.[]?.decisions[]?.value] | index($a) != null and index($p) != null' <<<"$decisions" >/dev/null && break
+  sleep 2
+done
+banned_for() { # <address> <scenario prefix>
+  jq -e --arg ip "$1" --arg s "$2" \
+    '[.[]?.decisions[]? | select(.value == $ip and (.scenario | startswith($s)))] | length > 0' <<<"$decisions" >/dev/null
+}
+banned_for "$attacker" firix/authentik-bf || fail "no firix/authentik-bf ban for $attacker; decisions: $decisions"
+pass "6 wrong passwords: $attacker banned by firix/authentik-bf"
+alerts=$(cscli alerts list -o json)
+jq -e --arg ip "$prober" '[.[] | select(.source.ip == $ip and .scenario == "firix/authentik-bf_user-enum")] | length > 0' \
+  <<<"$alerts" >/dev/null || fail "no firix/authentik-bf_user-enum alert for $prober"
+banned_for "$prober" firix/authentik-bf || fail "no ban for $prober"
+pass "6 unknown usernames: $prober banned (user enumeration)"
+for traefik in "$TRAEFIK_IPV4" "$TRAEFIK_IPV6"; do
+  ! banned_for "$traefik" "" || fail "Traefik's address $traefik was banned"
+done
+pass "no ban on Traefik's own addresses"
+docker rm -f authentik-smoke-crowdsec >/dev/null
 
 # --- backups ---------------------------------------------------------------------
 dump_bytes=$(docker exec authentik-postgresql-1 pg_dump --username authentik --format custom authentik | wc -c)

@@ -62,6 +62,10 @@ check "nothing privileged, no host namespaces" \
   '.services | to_entries[] | select(.value.privileged == true or .value.network_mode == "host" or .value.pid == "host" or .value.ipc == "host") | .key'
 check "server and worker not run as root" \
   '.services | to_entries[] | select((.key == "server" or .key == "worker") and ((.value.user // "") | test("^(root|0)(:|$)"))) | .key'
+check "the server's log is opted in to the ingress's CrowdSec (type authentik)" \
+  '.services.server.labels as $l
+   | select(($l["crowdsec.enable"] // "") != "true" or ($l["crowdsec.labels.type"] // "") != "authentik")
+   | "server: crowdsec.enable=\($l["crowdsec.enable"] // "unset"), crowdsec.labels.type=\($l["crowdsec.labels.type"] // "unset")"'
 check "only the server joins edge" \
   '.services | to_entries[] | select(.key != "server" and ((.value.networks // {}) | has("edge"))) | .key'
 # authentik copies the base URL into its settings once, so a wrong one stays
