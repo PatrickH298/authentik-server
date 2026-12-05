@@ -109,8 +109,9 @@ The host bootstrap (cloud-infra) owns these; nothing here can do them:
   resource has `prevent_destroy`, the bootstrap formats the disk only when it
   has no filesystem, and it waits for Terraform to attach the disk before
   mounting it.
-- **The ingress stack running first**: it creates the `edge` network. Its
-  `.env` needs no change for authentik (CrowdSec log parsing is optional, below).
+- **The ingress stack running first**: it creates the `edge` network. On
+  this host its `COMPOSE_FILE` includes `overlays/crowdsec-authentik.yaml`
+  ([below](#crowdsec-bans-for-failed-sign-ins)).
 - **stack-sync** deploying this repository's `main` (cloud-infra's
   `hosts/authentik/stacks.json`, with a 15-minute `wait_timeout` for the first
   start's migrations). It runs Compose on the host, so `env_file` and the bind
@@ -462,14 +463,39 @@ non-secret settings to `x-authentik-environment` in `compose.yml`, for example
 `AUTHENTIK_EMAIL__PASSWORD` to the secrets file. The worker sends mail through
 the `egress` network.
 
-## CrowdSec reading authentik's log (optional)
+## CrowdSec bans for failed sign-ins
 
-The ingress CrowdSec can ban addresses that keep failing to sign in. Uncomment
-the two `crowdsec.*` labels on the server and add `firix/authentik` to
-`CROWDSEC_EXTRA_COLLECTIONS` in the ingress stack's `.env`. It is a community
-collection: read it on the CrowdSec hub before trusting it. Bans use the
-address authentik logs, which is right only because authentik trusts Traefik
-alone for `X-Forwarded-For`.
+The ingress's CrowdSec reads the server's log (its `crowdsec.*` labels) and
+bans, for 4 hours on every site of this host, an address that:
+
+- fails to sign in more than 5 times in quick succession (5 leak out every
+  100 seconds), wrong passwords and unknown usernames alike;
+- or tries more than 5 different usernames within about 5 minutes.
+
+The parser and scenarios are the community hub collection `firix/authentik`,
+vendored and pinned in the ingress repository
+([`crowdsec/authentik/`](https://github.com/PatrickH298/traefik-crowdsec/tree/main/crowdsec/authentik))
+and loaded through its `overlays/crowdsec-authentik.yaml`, which this host's
+ingress `.env` (cloud-infra) lists in `COMPOSE_FILE`. Other hosts leave the
+overlay out. Without it, the labels do nothing: CrowdSec reads the lines and
+ignores them.
+
+The address banned is the one authentik logs. That is the client's only
+because authentik trusts `X-Forwarded-For` from Traefik's addresses alone
+(`AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS`): otherwise anyone could put an
+address of their choice in the header and have it banned.
+
+Allowlist your own addresses so a run of typos cannot lock you out
+([operations.md](https://github.com/PatrickH298/traefik-crowdsec/blob/main/docs/operations.md#crowdsec-day-to-day)
+in the ingress repository), and lift a ban if one happens:
+
+```bash
+docker exec ingress-crowdsec-1 cscli decisions delete --ip <address>
+```
+
+The smoke test fails real sign-ins and replays the server's log through the
+ingress's CrowdSec image and vendored files, so an authentik release that
+changes what it logs fails CI on its upgrade pull request.
 
 ## Day to day
 
@@ -501,7 +527,8 @@ upstream workflow pushes:
   digest; no interpolation; no published ports; state only under
   `/srv/authentik`; no Docker socket; read-only, no capabilities and
   `no-new-privileges` on every service; nothing privileged; server and worker
-  not root; only the server on `edge`; the base URL is the router's host. It
+  not root; only the server on `edge`; the base URL is the router's host; the
+  server's log opted in to CrowdSec. It
   names the exact key that breaks a rule.
 - **Smoke test** (`ci/smoke-test.sh`): starts `compose.yml` as deployed, on a
   runner with throwaway secrets and an `edge` network addressed like the
@@ -509,8 +536,10 @@ upstream workflow pushes:
   Base URL setting; read-only root filesystems, no capabilities, no Docker
   socket, no published ports; authentik as uid 1000; only the server on `edge`; Postgres without a
   route out; `X-Forwarded-For` believed from Traefik's addresses only, over IPv4 and IPv6; initial
-  setup closed; `pg_dump` working; and a second start (as stack-sync does on every
-  deploy) succeeding.
+  setup closed; failed sign-ins getting the client banned by the ingress's
+  CrowdSec image with its vendored `firix/authentik` files (taken from the
+  ingress's `main`), and never Traefik's own addresses; `pg_dump` working; and
+  a second start (as stack-sync does on every deploy) succeeding.
 
 Actions are pinned by commit SHA and the lint tools by hash; Renovate keeps
 them current in one grouped pull request, which merges itself once the
