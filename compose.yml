@@ -91,7 +91,7 @@ services:
           create_host_path: true
 
   postgresql:
-    image: docker.io/library/postgres:16-alpine@sha256:74da1b01945a2d0fa0970e7fdcb172e5b8efc45f87d0ead19be6f95f0c0e663d
+    image: docker.io/library/postgres:16-alpine@sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585
     <<: [*hardening, *secrets]
     # The image's entrypoint starts as root, takes ownership of the data
     # directory and drops to the postgres user: these capabilities only.
